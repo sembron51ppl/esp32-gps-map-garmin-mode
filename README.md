@@ -1,6 +1,6 @@
-# esp32-gps-map-garmin-mode
+## Jika proyek ini bermanfaat, Anda bisa memberikan donasi melalui [Saweria](https://saweria.co/sembron51)
 
-> Jika proyek ini bermanfaat, Anda bisa memberikan donasi melalui [Saweria](https://saweria.co/sembron51).
+# esp32-gps-map-garmin-mode
 
 Program Termux dan installer peta navigasi, notifikasi Google Maps, serta cuaca OpenWeatherMap untuk ESP32-C3.
 
