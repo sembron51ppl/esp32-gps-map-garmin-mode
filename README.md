@@ -1,5 +1,7 @@
 # esp32-gps-map-garmin-mode
 
+> Jika proyek ini bermanfaat, Anda bisa memberikan donasi melalui [Saweria](https://saweria.co/sembron51).
+
 Program Termux dan installer peta navigasi, notifikasi Google Maps, serta cuaca OpenWeatherMap untuk ESP32-C3.
 
 ![Pratinjau Peta](./preview_map.png)
@@ -59,7 +61,3 @@ Tambahkan widget **Termux:Widget** ke layar utama HP. Tiga pintasan yang tersedi
 ## Peta Offline (`osm_cache`)
 
 Folder `~/osm_cache` dibuat otomatis oleh `map_sender.py` saat pertama kali dijalankan dan akan mengisi *tile* peta secara otomatis ketika perangkat terhubung ke internet. Jika ingin menyiapkan peta *offline* sebelum bepergian, jalankan `download_map.py` atau pintasan `2_Download_Peta_Offline.sh`.
-
-## Donasi
-
-Jika proyek ini bermanfaat, Anda bisa memberikan donasi melalui [Saweria](https://saweria.co/sembron51).
