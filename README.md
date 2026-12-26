@@ -3,13 +3,14 @@
 ## Bahan :
 - Esp32 C3 Super mini
 - Display TFT 2.8' SPI
-- GY-BMP280
+- GY-BMP280 (Temperature sensor)
 - Tact micro switch
 - Resistor 2x 100k
 - Software android
 - Termux
 - Termux.api
 - termux.widget
+- Api Key (openweatermap)
   
 # esp32-gps-map-garmin-mode
 
