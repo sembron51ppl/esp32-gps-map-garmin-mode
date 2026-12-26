@@ -6,6 +6,10 @@
 - GY-BMP280
 - Tact micro switch
 - Resistor 2x 100k
+- Software android
+- Termux
+- Termux.api
+- termux.widget
   
 # esp32-gps-map-garmin-mode
 
