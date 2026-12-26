@@ -11,6 +11,17 @@
 - Termux.api
 - termux.widget
 - Api Key (openweatermap)
+- Googgle Maps
+
+## Fitur :
+- Date and Clock
+- Themperature real time (bmp280)
+- Altimeter (bmp280)
+- Weather Prediction (Via-openweathermap)
+- GPS MINI MAPS (Auto)
+- Setting Wifi (Webportal)
+- Battery Indicator (R100k)
+- Display brightness level (TactSwitch)
   
 # esp32-gps-map-garmin-mode
 
