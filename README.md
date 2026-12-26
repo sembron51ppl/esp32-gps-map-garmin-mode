@@ -1,5 +1,12 @@
 ## Jika proyek ini bermanfaat, Anda bisa memberikan donasi melalui [Saweria](https://saweria.co/sembron51)
 
+## Bahan :
+- Esp32 C3 Super mini
+- Display TFT 2.8' SPI
+- GY-BMP280
+- Tact micro switch
+- Resistor 2x 100k
+  
 # esp32-gps-map-garmin-mode
 
 Program Termux dan installer peta navigasi, notifikasi Google Maps, serta cuaca OpenWeatherMap untuk ESP32-C3.
