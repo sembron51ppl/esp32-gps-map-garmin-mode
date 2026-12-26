@@ -18,7 +18,7 @@
 - Themperature real time (bmp280)
 - Altimeter (bmp280)
 - Weather Prediction (Via-openweathermap)
-- GPS MINI MAPS (Auto)
+- GPS MINI MAPS (Auto) Termux Android
 - Setting Wifi (Webportal)
 - Battery Indicator (R100k)
 - Display brightness level (TactSwitch)
