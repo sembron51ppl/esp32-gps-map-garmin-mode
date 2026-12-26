@@ -1,0 +1,1945 @@
+#define LGFX_USE_V1
+#include <LovyanGFX.hpp>
+#include <WiFi.h>
+#include <WiFiUdp.h>
+#include <WebServer.h>
+#include <DNSServer.h>
+#include <Wire.h>
+#include <Adafruit_BMP280.h>
+#include <Preferences.h>
+#include <cstdio>
+#include <cstring>
+#include <ctime>
+#include <cmath>
+#include <sys/time.h>
+
+// === SESUAIKAN DI SINI ===
+// Kredensial default (hanya dipakai jika NVS Preferences masih kosong)
+static constexpr const char* DEFAULT_WIFI_SSID = "NAMA_HOTSPOT_HP";
+static constexpr const char* DEFAULT_WIFI_PASS = "PASSWORD_HOTSPOT_HP";
+char wifiSsid[33] = "NAMA_HOTSPOT_HP";
+char wifiPass[65] = "PASSWORD_HOTSPOT_HP";
+
+// Hotspot sementara saat masuk Mode Setup Wi-Fi dari HP
+static constexpr const char* SETUP_AP_SSID = "ESP32-MAP-SETUP";
+static constexpr const char* SETUP_AP_PASS = "12345678"; // 8-63 karakter, atau "" tanpa password
+static constexpr uint32_t SETUP_PORTAL_TIMEOUT_MS = 300000; // Auto-keluar setelah 5 menit tanpa aktivitas
+static constexpr uint8_t  MAX_SCAN_SSIDS          = 12;
+static const IPAddress SETUP_AP_IP(192, 168, 4, 1);
+static const IPAddress SETUP_AP_MASK(255, 255, 255, 0);
+static constexpr float BAT_CAL       = 1.00f;     // Kalibrasi: V_multimeter / V_terbaca
+static constexpr float SEA_LEVEL_HPA = 1013.25f;  // Tekanan acuan MDPL (1 hPa ~= 8.4 m)
+
+// Pengaturan Wi-Fi otomatis (Tampilan 1 OFF setelah TIM1 & WTH1 sinkron, Tampilan 2 ON)
+static constexpr uint32_t SYNC_TIMEOUT_MS    = 60000; // Batas tunggu sync di Tampilan 1 (ubah ke 90000/120000 jika jaringan lambat)
+static constexpr uint32_t SYNC_AFTER_BOTH_MS = 150;   // Jeda setelah '1' terkirim saat jam & cuaca lengkap
+static constexpr uint32_t WIFI_OFF_GRACE_MS  = 50;    // Jeda setelah '1' terkirim saat pindah 2 -> 1 / timeout
+static constexpr uint32_t WIFI_COOLDOWN_MS   = 1000;  // Jeda minimal antar transisi ON/OFF Wi-Fi
+static constexpr uint32_t BEACON_RETRY_MS    = 500;   // Jeda sebelum beacon ulang setelah socket terpotong
+static constexpr uint32_t BEACON_INTERVAL_MS = 2000;  // Interval beacon UDP ESP32MAP normal
+// =========================
+
+// === PIN SISI KANAN (5V, G, 3.3, 4, 3, 2, 1, 0) ===
+static constexpr uint8_t PIN_I2C_SCL = 4;  // GY-BMP280-3.3 SCL
+static constexpr uint8_t PIN_I2C_SDA = 3;  // GY-BMP280-3.3 SDA
+// GPIO 2 dibiarkan kosong; disarankan pull-up 10k ke 3V3 untuk stabilitas boot.
+static constexpr uint8_t PIN_BTN     = 1;  // Tactile switch ke G (GND)
+static constexpr uint8_t PIN_BAT_ADC = 0;  // ADC1_CH0 (2x R100k, khusus baterai 1S maks 4.2V)
+
+// === PIN SISI KIRI DISPLAY - JALUR LURUS LCD 2.8" ST7789 MERAH (5, 6, 7, 8, 9, 10) ===
+static constexpr uint8_t PIN_TFT_BL  = 5;   // LED / Backlight PWM (pin 8 LCD)
+static constexpr uint8_t PIN_TFT_SCL = 6;   // SCK / SPI Clock (pin 7 LCD, native FSPI)
+static constexpr uint8_t PIN_TFT_SDA = 7;   // SDI / MOSI (pin 6 LCD, native FSPI)
+static constexpr uint8_t PIN_TFT_DC  = 8;   // DC (pin 5 LCD; pin strapping/LED onboard)
+static constexpr uint8_t PIN_TFT_RS  = 9;   // RESET (pin 4 LCD; pin BOOT, pull-up 10k ke 3V3 disarankan)
+static constexpr uint8_t PIN_TFT_CS  = 10;  // CS aktif LOW (pin 3 LCD, native FSPICS0)
+// GPIO 20 & 21 dibiarkan kosong.
+
+static constexpr uint16_t TCP_PORT          = 5000;
+static constexpr uint16_t UDP_PORT          = 5001;
+static constexpr uint16_t TFT_W             = 240;
+static constexpr uint16_t TFT_H             = 320;
+static constexpr uint16_t TOP_BAR_H         = 30;
+static constexpr uint16_t MAP_Y             = 30;
+static constexpr uint16_t MAP_H             = 290;   // 29 strip x 10 baris
+static constexpr uint16_t STRIP_ROWS        = 10;    // Buffer statis 4.800 byte
+static constexpr uint32_t FRAME_DEADLINE_MS = 7000;  // Longgar untuk sinyal lemah; delay(1) di readExact() memberi makan watchdog
+static constexpr uint32_t CLIENT_IDLE_MS    = 60000; // 3x interval sync TIM1 (20 detik)
+
+enum PageMode : uint8_t { PAGE_CLOCK = 0, PAGE_MAP = 1 };
+enum WifiNotifyState : uint8_t { NOTIFY_NONE = 0, NOTIFY_CLOCK = 1, NOTIFY_MAP = 2 };
+
+PageMode pageMode = PAGE_CLOCK;
+uint32_t pageGen  = 0;
+
+uint16_t stripBuf[TFT_W * STRIP_ROWS];
+
+WiFiServer server(TCP_PORT);
+WiFiClient activeClient;
+WiFiUDP udp;
+Adafruit_BMP280 bmp;
+Preferences prefs;
+WebServer setupServer(80);
+DNSServer dnsServer;
+bool setupModeActive      = false;
+bool portalRestartPending = false;
+uint32_t portalRestartAtMs    = 0;
+uint32_t portalLastActivityMs = 0;
+bool portalWaitBtnRelease = false;
+bool portalBtnRawPrev     = HIGH;
+bool portalBtnStable      = HIGH;
+bool portalBtnPressed     = false;
+uint32_t portalBtnDebounceMs = 0;
+char scannedSsids[MAX_SCAN_SSIDS][33];
+uint8_t scannedCount = 0;
+bool portalDnsOk    = false;
+bool portalServerOk = false;
+
+// State sensor BMP280
+bool bmpOk         = false;
+bool tempValid     = false;
+bool altValid      = false;
+bool altFilterInit = false;
+uint8_t bmpFailCount  = 0;
+uint8_t tempFailCount = 0;
+uint8_t altFailCount  = 0;
+
+// State Wi-Fi & sinkronisasi otomatis (seluruh operasi socket dipusatkan di loop())
+bool wifiTargetOn       = true;
+bool wifiRadioOn        = false;
+bool wifiOffPending     = false;
+bool wifiOffNotifySent  = false;
+bool clockSyncActive    = true;
+bool streamDesynced     = false;
+bool streamResetPending = false;
+bool wifiReady          = false;
+bool serverStarted      = false;
+bool udpStarted         = false;
+bool beaconArmed        = false;
+WifiNotifyState pendingNotify = NOTIFY_NONE;
+
+bool timeSynced    = false;
+bool weatherSynced = false;
+bool mapDrawnOnce  = false;
+
+float lastTempC    = 0.0f;
+int lastTempDeci   = -9999;   // Dalam satuan 0.1 C (contoh: 285 = 28.5 C)
+float altFilteredM = 0.0f;
+int lastAltInt     = -99999;
+
+float batFilteredV = 0.0f;
+int batPct         = 0;
+bool batValid      = false;
+
+uint16_t weatherId    = 800;
+bool weatherNight     = false;
+char weatherLabel[17] = "TUNGGU";
+
+int lastClockMin   = -1;
+int lastClockSec   = -1;
+int lastDateKey    = -1;
+int lastWifiState  = -1;
+int lastBatDrawKey = -1;
+int lastWaitState  = -1;
+bool colonOn       = true;
+
+// Kecerahan BL (4 level, tersimpan di NVS Preferences)
+static constexpr uint8_t BRIGHT_STEPS = 4;
+const uint8_t brightLevels[BRIGHT_STEPS] = {64, 128, 192, 255};
+const uint8_t brightPct[BRIGHT_STEPS]    = {25, 50, 75, 100};
+uint8_t brightIdx         = 3;
+bool pendingBrightSave    = false;
+bool brightOsdActive      = false;
+uint32_t brightOsdUntilMs = 0;
+
+uint32_t lastBmpMs            = 0;
+uint32_t lastBmpRetryMs       = 0;
+uint32_t lastBatMs            = 0;
+uint32_t nextBeaconMs         = 0;
+uint32_t lastUdpRetryMs       = 0;
+uint32_t lastReconnectMs      = 0;
+uint32_t lastPacketMs         = 0;
+uint32_t clockSyncStartMs     = 0;
+uint32_t wifiOffAtMs          = 0;
+uint32_t wifiOffGraceMs       = WIFI_OFF_GRACE_MS;
+uint32_t lastWifiTransitionMs = 0;
+uint8_t  wifiRetryCount       = 0;
+
+// Debounce tombol
+bool btnRawPrev          = HIGH;
+bool btnStable           = HIGH;
+uint32_t btnDebounceMs   = 0;
+uint32_t btnPressStartMs = 0;
+bool btnLongFired        = false;
+
+const uint8_t SEG_MAP[10] = {
+  0x3F, 0x06, 0x5B, 0x4F, 0x66, 0x6D, 0x7D, 0x07, 0x7F, 0x6F
+};
+const char* DAY_ID[7]    = {"Min", "Sen", "Sel", "Rab", "Kam", "Jum", "Sab"};
+const char* MONTH_ID[12] = {"Jan", "Feb", "Mar", "Apr", "Mei", "Jun",
+                            "Jul", "Agu", "Sep", "Okt", "Nov", "Des"};
+
+class LGFX : public lgfx::LGFX_Device {
+  lgfx::Panel_ST7789 _panel;
+  lgfx::Bus_SPI      _bus;
+  lgfx::Light_PWM    _light;
+
+public:
+  LGFX() {
+    {
+      auto cfg = _bus.config();
+      cfg.spi_host    = SPI2_HOST;
+      cfg.spi_mode    = 0;
+      cfg.freq_write  = 27000000;
+      cfg.freq_read   = 16000000;
+      cfg.spi_3wire   = false;
+      cfg.use_lock    = true;
+      cfg.dma_channel = SPI_DMA_CH_AUTO;
+      cfg.pin_sclk    = PIN_TFT_SCL;  // GPIO 6 -> LCD SCK
+      cfg.pin_mosi    = PIN_TFT_SDA;  // GPIO 7 -> LCD SDI (MOSI)
+      cfg.pin_miso    = -1;
+      cfg.pin_dc      = PIN_TFT_DC;   // GPIO 8 -> LCD DC
+      _bus.config(cfg);
+      _panel.setBus(&_bus);
+    }
+    {
+      auto cfg = _panel.config();
+      cfg.pin_cs          = PIN_TFT_CS;  // GPIO 10 -> LCD CS
+      cfg.pin_rst         = PIN_TFT_RS;  // GPIO 9  -> LCD RESET
+      cfg.pin_busy        = -1;
+      cfg.panel_width     = TFT_W;
+      cfg.panel_height    = TFT_H;
+      cfg.offset_x        = 0;
+      cfg.offset_y        = 0;
+      cfg.offset_rotation = 0;
+      cfg.readable        = false;
+      cfg.invert          = true;   // Ubah ke false jika warna negatif (sebagian batch TN PCB merah)
+      cfg.rgb_order       = false;  // Ubah ke true jika merah & biru tertukar
+      cfg.dlen_16bit      = false;
+      cfg.bus_shared      = false;
+      _panel.config(cfg);
+    }
+    {
+      auto cfg = _light.config();
+      cfg.pin_bl      = PIN_TFT_BL;  // GPIO 5 -> LCD LED
+      cfg.invert      = false;       // Ubah ke true jika logika BL terbalik
+      cfg.freq        = 5000;
+      cfg.pwm_channel = 1;
+      _light.config(cfg);
+      _panel.setLight(&_light);
+    }
+    setPanel(&_panel);
+  }
+};
+
+LGFX tft;
+
+uint16_t colTopBar()  { return tft.color565(30, 35, 38); }
+uint16_t colLime()    { return tft.color565(115, 200, 56); }
+uint16_t colDivider() { return tft.color565(120, 126, 118); }
+uint16_t colSea()     { return tft.color565(0, 175, 255); }
+uint16_t colWifiOn()  { return tft.color565(0, 185, 255); }
+uint16_t colRain()    { return tft.color565(30, 155, 255); }
+uint16_t colBolt()    { return tft.color565(255, 198, 30); }
+uint16_t colRed()     { return tft.color565(225, 58, 46); }
+
+uint16_t oliveColorAt(int y) {
+  if (y < MAP_Y) y = MAP_Y;
+  if (y > TFT_H - 1) y = TFT_H - 1;
+  float t = static_cast<float>(y - MAP_Y) / static_cast<float>(TFT_H - 1 - MAP_Y);
+  uint8_t r = static_cast<uint8_t>(82.0f * (1.0f - t) + 4.0f * t);
+  uint8_t g = static_cast<uint8_t>(90.0f * (1.0f - t) + 5.0f * t);
+  uint8_t b = static_cast<uint8_t>(60.0f * (1.0f - t) + 3.0f * t);
+  return tft.color565(r, g, b);
+}
+
+void fillOliveGrad(int x, int y, int w, int h) {
+  for (int row = y; row < y + h; row++) {
+    tft.drawFastHLine(x, row, w, oliveColorAt(row));
+  }
+}
+
+void fillCircleOliveGrad(int cx, int cy, int r) {
+  for (int dy = -r; dy <= r; dy++) {
+    int dx = static_cast<int>(sqrtf(static_cast<float>(r * r - dy * dy)));
+    int y = cy + dy;
+    tft.drawFastHLine(cx - dx, y, dx * 2 + 1, oliveColorAt(y));
+  }
+}
+
+void drawThickLine(int x0, int y0, int x1, int y1, int r, uint16_t col) {
+  int dx = x1 - x0;
+  int dy = y1 - y0;
+  int adx = (dx < 0) ? -dx : dx;
+  int ady = (dy < 0) ? -dy : dy;
+  int steps = (adx > ady) ? adx : ady;
+  if (steps == 0) {
+    tft.fillCircle(x0, y0, r, col);
+    return;
+  }
+  for (int i = 0; i <= steps; i++) {
+    int px = x0 + (dx * i) / steps;
+    int py = y0 + (dy * i) / steps;
+    tft.fillCircle(px, py, r, col);
+  }
+}
+
+// === 7-SEGMENT ===
+void drawSegH(int x, int y, int len, int t, uint16_t col) {
+  int ht = t / 2;
+  tft.fillRect(x + ht, y, len - t, t, col);
+  tft.fillTriangle(x, y + ht, x + ht, y, x + ht, y + t - 1, col);
+  tft.fillTriangle(x + len - 1, y + ht, x + len - ht - 1, y, x + len - ht - 1, y + t - 1, col);
+}
+
+void drawSegV(int x, int y, int len, int t, uint16_t col) {
+  int ht = t / 2;
+  tft.fillRect(x, y + ht, t, len - t, col);
+  tft.fillTriangle(x + ht, y, x, y + ht, x + t - 1, y + ht, col);
+  tft.fillTriangle(x + ht, y + len - 1, x, y + len - ht - 1, x + t - 1, y + len - ht - 1, col);
+}
+
+void drawSegMask(int x, int y, int w, int h, int t, uint8_t mask, uint16_t col) {
+  int ht = t / 2;
+  int hLen = w - t - 2;
+  int vLen = (h - t) / 2 - 3;
+  int yMid = y + (h - t) / 2;
+  int xOff = x + ht + 1;
+
+  if (mask & 0x01) drawSegH(xOff, y, hLen, t, col);
+  if (mask & 0x02) drawSegV(x + w - t, y + ht + 1, vLen, t, col);
+  if (mask & 0x04) drawSegV(x + w - t, yMid + ht + 1, vLen, t, col);
+  if (mask & 0x08) drawSegH(xOff, y + h - t, hLen, t, col);
+  if (mask & 0x10) drawSegV(x, yMid + ht + 1, vLen, t, col);
+  if (mask & 0x20) drawSegV(x, y + ht + 1, vLen, t, col);
+  if (mask & 0x40) drawSegH(xOff, yMid, hLen, t, col);
+}
+
+// === IKON STATUS BAR & BATERAI ===
+void drawWifiIcon(int cx, int cy, uint16_t col) {
+  tft.fillRect(cx - 14, 4, 28, 22, colTopBar());
+  tft.fillCircle(cx, cy, 2, col);
+  tft.fillArc(cx, cy, 7, 5, 225, 315, col);
+  tft.fillArc(cx, cy, 12, 10, 225, 315, col);
+  tft.fillArc(cx, cy, 17, 15, 225, 315, col);
+}
+
+int voltageToPct(float v) {
+  static const float V_PTS[6] = {3.30f, 3.55f, 3.70f, 3.80f, 3.95f, 4.12f};
+  static const float P_PTS[6] = {0.0f, 10.0f, 25.0f, 50.0f, 75.0f, 100.0f};
+  if (v <= V_PTS[0]) return 0;
+  if (v >= V_PTS[5]) return 100;
+  for (int i = 0; i < 5; i++) {
+    if (v <= V_PTS[i + 1]) {
+      float frac = (v - V_PTS[i]) / (V_PTS[i + 1] - V_PTS[i]);
+      return static_cast<int>(lroundf(P_PTS[i] + frac * (P_PTS[i + 1] - P_PTS[i])));
+    }
+  }
+  return 100;
+}
+
+int batteryBars(int pct) {
+  if (pct >= 76) return 4;
+  if (pct >= 51) return 3;
+  if (pct >= 26) return 2;
+  if (pct >= 8)  return 1;
+  return 0;
+}
+
+int batteryBarsHyst(int pct, int prevBars) {
+  if (prevBars < 0) return batteryBars(pct);
+  static const int TH[4] = {8, 26, 51, 76};
+  int b = prevBars;
+  while (b < 4 && pct >= TH[b] + 3) b++;
+  while (b > 0 && pct <  TH[b - 1] - 3) b--;
+  return b;
+}
+
+void drawBatteryIcon(int x, int y, int bars, bool valid) {
+  tft.fillRect(x - 1, y - 1, 34, 18, colTopBar());
+  uint16_t frameCol = valid ? TFT_WHITE : TFT_DARKGREY;
+  tft.drawRoundRect(x, y, 28, 16, 2, frameCol);
+  tft.fillRect(x + 28, y + 4, 3, 8, frameCol);
+  if (!valid) return;
+
+  uint16_t barCol = (bars >= 3) ? colLime() : (bars == 2 ? TFT_YELLOW : colRed());
+  for (int i = 0; i < bars; i++) {
+    tft.fillRect(x + 3 + i * 6, y + 3, 4, 10, barCol);
+  }
+}
+
+void drawBrightOsd() {
+  tft.fillRect(0, 0, 168, TOP_BAR_H, colTopBar());
+  tft.setFont(&fonts::Font2);
+  tft.setTextSize(1.0f, 1.0f);
+  tft.setTextDatum(lgfx::middle_left);
+  tft.setTextColor(TFT_WHITE, colTopBar());
+  char buf[16];
+  snprintf(buf, sizeof(buf), "BL %u%%", brightPct[brightIdx]);
+  tft.drawString(buf, 8, TOP_BAR_H / 2);
+
+  tft.drawRoundRect(76, 10, 80, 10, 3, TFT_WHITE);
+  int fillW = (76 * brightPct[brightIdx]) / 100;
+  tft.fillRect(78, 12, fillW, 6, colLime());
+  tft.setTextDatum(lgfx::top_left);
+}
+
+void loadBrightness() {
+  if (prefs.begin("c3map", true)) {
+    brightIdx = prefs.getUChar("br", 3);
+    prefs.end();
+  }
+  if (brightIdx >= BRIGHT_STEPS) brightIdx = 3;
+}
+
+bool isAllHex(const char* s, size_t len) {
+  for (size_t i = 0; i < len; i++) {
+    char c = s[i];
+    bool ok = (c >= '0' && c <= '9') ||
+              (c >= 'a' && c <= 'f') ||
+              (c >= 'A' && c <= 'F');
+    if (!ok) return false;
+  }
+  return true;
+}
+
+bool isValidWifiPass(const char* p, size_t len) {
+  if (len == 0) return true;                          // Jaringan terbuka (open)
+  if (len >= 8 && len <= 63) return true;             // WPA/WPA2-PSK passphrase standar
+  if (len == 64 && isAllHex(p, 64)) return true;      // Raw 256-bit PMK/PSK hex
+  return false;
+}
+
+void wifiBeginSta() {
+  if (wifiPass[0] != '\0') WiFi.begin(wifiSsid, wifiPass);
+  else WiFi.begin(wifiSsid);
+}
+
+void loadWifiCreds() {
+  strncpy(wifiSsid, DEFAULT_WIFI_SSID, sizeof(wifiSsid) - 1);
+  wifiSsid[sizeof(wifiSsid) - 1] = '\0';
+  strncpy(wifiPass, DEFAULT_WIFI_PASS, sizeof(wifiPass) - 1);
+  wifiPass[sizeof(wifiPass) - 1] = '\0';
+
+  if (prefs.begin("c3map", true)) {
+    String s = prefs.isKey("ssid") ? prefs.getString("ssid", "") : "";
+    String p = prefs.isKey("pass") ? prefs.getString("pass", "") : "";
+    prefs.end();
+    if (s.length() > 0 && s.length() <= 32 && isValidWifiPass(p.c_str(), p.length())) {
+      strncpy(wifiSsid, s.c_str(), sizeof(wifiSsid) - 1);
+      wifiSsid[sizeof(wifiSsid) - 1] = '\0';
+      strncpy(wifiPass, p.c_str(), sizeof(wifiPass) - 1);
+      wifiPass[sizeof(wifiPass) - 1] = '\0';
+    }
+  }
+}
+
+bool saveWifiCreds(const String& s, const String& p) {
+  if (s.length() == 0 || s.length() > 32) return false;
+  if (!isValidWifiPass(p.c_str(), p.length())) return false;
+
+  if (!prefs.begin("c3map", false)) return false;
+
+  String oldSsid  = prefs.isKey("ssid") ? prefs.getString("ssid", "") : "";
+  bool hadOldPass = prefs.isKey("pass");
+  String oldPass  = hadOldPass ? prefs.getString("pass", "") : "";
+
+  bool okS = (prefs.putString("ssid", s) > 0);
+  bool okP = false;
+  if (okS) {
+    if (p.length() == 0) {
+      okP = !prefs.isKey("pass") || prefs.remove("pass");
+    } else {
+      okP = (prefs.putString("pass", p) > 0);
+    }
+  }
+
+  // Rollback jika salah satu penulisan NVS gagal agar tidak setengah berubah
+  if (!okS || !okP) {
+    if (okS && !okP) {
+      if (oldSsid.length() > 0) prefs.putString("ssid", oldSsid);
+      else prefs.remove("ssid");
+      if (hadOldPass) prefs.putString("pass", oldPass);
+      else prefs.remove("pass");
+    }
+    prefs.end();
+    return false;
+  }
+
+  prefs.end();
+
+  strncpy(wifiSsid, s.c_str(), sizeof(wifiSsid) - 1);
+  wifiSsid[sizeof(wifiSsid) - 1] = '\0';
+  strncpy(wifiPass, p.c_str(), sizeof(wifiPass) - 1);
+  wifiPass[sizeof(wifiPass) - 1] = '\0';
+  return true;
+}
+
+String htmlEscape(const char* in) {
+  String out;
+  out.reserve(strlen(in) + 12);
+  while (*in) {
+    switch (*in) {
+      case '&':  out += "&amp;";  break;
+      case '<':  out += "&lt;";   break;
+      case '>':  out += "&gt;";   break;
+      case '"':  out += "&quot;"; break;
+      case '\'': out += "&#39;";  break;
+      default:   out += *in;      break;
+    }
+    in++;
+  }
+  return out;
+}
+
+void performPortalRestart() {
+  if (portalServerOk) {
+    setupServer.stop();
+    portalServerOk = false;
+  }
+  if (portalDnsOk) {
+    dnsServer.stop();
+    portalDnsOk = false;
+  }
+  WiFi.softAPdisconnect(true);
+  delay(100);
+  ESP.restart();
+}
+
+void scanNearbyNetworksOnce() {
+  scannedCount = 0;
+  uint16_t bg = tft.color565(20, 24, 28);
+  tft.fillScreen(bg);
+  tft.setFont(&fonts::Font2);
+  tft.setTextSize(1.0f, 1.0f);
+  tft.setTextDatum(lgfx::middle_center);
+  tft.setTextColor(colLime(), bg);
+  tft.drawString("MODE SETUP WIFI", TFT_W / 2, 130);
+  tft.setTextColor(TFT_WHITE, bg);
+  tft.drawString("Memindai Wi-Fi sekitar...", TFT_W / 2, 162);
+  tft.setTextDatum(lgfx::top_left);
+
+  WiFi.mode(WIFI_STA);
+  WiFi.setTxPower(WIFI_POWER_8_5dBm);
+  WiFi.setSleep(false);
+  delay(80);
+
+  int n = WiFi.scanNetworks(false, false);
+  if (n > 0) {
+    // Pilih hingga MAX_SCAN_SSIDS jaringan unik berdasarkan sinyal (RSSI) terkuat
+    for (uint8_t slot = 0; slot < MAX_SCAN_SSIDS; slot++) {
+      int bestIdx  = -1;
+      int bestRssi = -999;
+      for (int i = 0; i < n; i++) {
+        String sn = WiFi.SSID(i);
+        if (sn.length() == 0 || sn.length() > 32) continue;
+        bool dup = false;
+        for (uint8_t j = 0; j < scannedCount; j++) {
+          if (strcmp(scannedSsids[j], sn.c_str()) == 0) {
+            dup = true;
+            break;
+          }
+        }
+        if (dup) continue;
+        int rssi = WiFi.RSSI(i);
+        if (rssi > bestRssi) {
+          bestRssi = rssi;
+          bestIdx  = i;
+        }
+      }
+      if (bestIdx < 0) break;
+      String chosen = WiFi.SSID(bestIdx);
+      strncpy(scannedSsids[scannedCount], chosen.c_str(), 32);
+      scannedSsids[scannedCount][32] = '\0';
+      scannedCount++;
+    }
+  }
+  WiFi.scanDelete();
+  WiFi.disconnect(true, false);
+  delay(80);
+}
+
+void drawCenteredFit(const char* txt, int y, uint16_t col, uint16_t bg) {
+  tft.setFont(&fonts::Font2);
+  tft.setTextSize(1.0f, 1.0f);
+  int w = tft.textWidth(txt);
+  if (w > TFT_W - 12 && w > 0) {
+    tft.setTextSize(static_cast<float>(TFT_W - 12) / static_cast<float>(w), 1.0f);
+  }
+  tft.setTextDatum(lgfx::middle_center);
+  tft.setTextColor(col, bg);
+  tft.drawString(txt, TFT_W / 2, y);
+  tft.setTextSize(1.0f, 1.0f);
+  tft.setTextDatum(lgfx::top_left);
+}
+
+void drawWifiSetupScreen(bool apOk, bool useApPass) {
+  uint16_t bg = tft.color565(20, 24, 28);
+  tft.fillScreen(bg);
+  tft.setFont(&fonts::Font2);
+  tft.setTextSize(1.0f, 1.0f);
+  tft.setTextDatum(lgfx::middle_center);
+
+  if (!apOk) {
+    tft.setTextColor(colRed(), bg);
+    tft.drawString("GAGAL MEMBUAT AP!", TFT_W / 2, 135);
+    tft.setTextColor(TFT_WHITE, bg);
+    tft.drawString("Klik tombol untuk restart", TFT_W / 2, 170);
+    tft.setTextDatum(lgfx::top_left);
+    return;
+  }
+
+  tft.setTextColor(colLime(), bg);
+  tft.drawString("MODE SETUP WIFI", TFT_W / 2, 68);
+
+  tft.setTextColor(TFT_WHITE, bg);
+  tft.drawString("1. Konek WiFi HP ke:", TFT_W / 2, 108);
+  drawCenteredFit(SETUP_AP_SSID, 132, colWifiOn(), bg);
+
+  if (useApPass) {
+    char pbuf[72];
+    snprintf(pbuf, sizeof(pbuf), "Pass: %s", SETUP_AP_PASS);
+    drawCenteredFit(pbuf, 156, TFT_LIGHTGREY, bg);
+  } else {
+    tft.setTextDatum(lgfx::middle_center);
+    tft.setTextColor(TFT_LIGHTGREY, bg);
+    tft.drawString("(Tanpa Password)", TFT_W / 2, 156);
+  }
+  tft.setTextDatum(lgfx::middle_center);
+
+  tft.setTextColor(TFT_WHITE, bg);
+  tft.drawString("2. Tunggu pop-up / buka:", TFT_W / 2, 196);
+  tft.setTextColor(colBolt(), bg);
+  tft.drawString("http://192.168.4.1", TFT_W / 2, 222);
+
+  tft.setTextColor(TFT_DARKGREY, bg);
+  tft.drawString(portalDnsOk ? "Captive Portal: ON" : "Buka browser manual", TFT_W / 2, 254);
+  tft.drawString("Klik tombol untuk batal", TFT_W / 2, 280);
+  tft.setTextDatum(lgfx::top_left);
+}
+
+void drawWifiSetupSavedScreen(const char* savedSsid) {
+  uint16_t bg = tft.color565(20, 24, 28);
+  tft.fillScreen(bg);
+  tft.setFont(&fonts::Font2);
+  tft.setTextSize(1.0f, 1.0f);
+  tft.setTextDatum(lgfx::middle_center);
+  tft.setTextColor(colLime(), bg);
+  tft.drawString("WIFI TERSIMPAN!", TFT_W / 2, 120);
+  drawCenteredFit(savedSsid, 154, colWifiOn(), bg);
+  tft.setTextDatum(lgfx::middle_center);
+  tft.setTextColor(TFT_WHITE, bg);
+  tft.drawString("ESP32-C3 restart...", TFT_W / 2, 192);
+  tft.setTextDatum(lgfx::top_left);
+}
+
+void sendCaptiveRedirect() {
+  portalLastActivityMs = millis();
+  setupServer.sendHeader("Cache-Control", "no-cache, no-store, must-revalidate");
+  setupServer.sendHeader("Location", "http://192.168.4.1/", true);
+  setupServer.sendHeader("Connection", "close");
+  setupServer.send(302, "text/plain", "");
+}
+
+void sendPortalError(int code, const char* msg) {
+  String resp;
+  resp.reserve(380);
+  resp += F("<!DOCTYPE html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'></head>"
+            "<body style='font-family:sans-serif;background:#1e2326;color:#fff;text-align:center;padding:24px'>"
+            "<div style='max-width:340px;margin:0 auto;background:#262d31;padding:18px;border-radius:12px'>"
+            "<h3 style='color:#e13a2e;margin-top:0'>Gagal Menyimpan</h3><p style='font-size:14px;line-height:1.4'>");
+  resp += htmlEscape(msg);
+  resp += F("</p><a href='/' style='display:inline-block;margin-top:8px;padding:10px 20px;background:#455a64;color:#fff;"
+            "text-decoration:none;border-radius:8px;font-weight:bold'>Kembali</a></div></body></html>");
+  setupServer.sendHeader("Cache-Control", "no-store");
+  setupServer.sendHeader("Connection", "close");
+  setupServer.send(code, "text/html; charset=utf-8", resp);
+}
+
+void schedulePortalRestart() {
+  portalRestartPending = true;
+  portalRestartAtMs    = millis() + 1200;
+}
+
+void startWifiSetupPortal() {
+  setupModeActive      = true;
+  portalRestartPending = false;
+  portalLastActivityMs = millis();
+
+  if (activeClient) activeClient.stop();
+  if (udpStarted) { udp.stop(); udpStarted = false; }
+  if (serverStarted) { server.end(); serverStarted = false; }
+  setupServer.stop();
+  dnsServer.stop();
+  portalDnsOk    = false;
+  portalServerOk = false;
+  wifiReady    = false;
+  wifiRadioOn  = false;
+  wifiTargetOn = false;
+
+  WiFi.persistent(false);
+  WiFi.setAutoReconnect(false);
+  WiFi.disconnect(true, false);
+  delay(100);
+
+  // Scan sekali sebelum WIFI_AP agar koneksi HP ke portal tidak pernah terputus
+  scanNearbyNetworksOnce();
+
+  WiFi.mode(WIFI_AP);
+  size_t apPassLen = strlen(SETUP_AP_PASS);
+  bool useApPass = (apPassLen >= 8 && apPassLen <= 63);
+  bool apOk = useApPass
+                ? WiFi.softAP(SETUP_AP_SSID, SETUP_AP_PASS, 1, 0, 2)
+                : WiFi.softAP(SETUP_AP_SSID, nullptr, 1, 0, 2);
+  if (apOk) {
+    // Atur IP statis setelah softAP aktif untuk menghindari race condition DHCP pada core arduino-esp32
+    delay(100);
+    WiFi.softAPConfig(SETUP_AP_IP, SETUP_AP_IP, SETUP_AP_MASK);
+  }
+  // Wajib di ESP32-C3 Super Mini agar SoftAP terlihat stabil di HP
+  WiFi.setTxPower(WIFI_POWER_8_5dBm);
+  WiFi.setSleep(false);
+
+  portalDnsOk = false;
+  if (apOk) {
+    dnsServer.setErrorReplyCode(DNSReplyCode::NoError);
+    portalDnsOk = dnsServer.start(53, "*", SETUP_AP_IP);
+  }
+
+  drawWifiSetupScreen(apOk, useApPass);
+
+  if (apOk) {
+    setupServer.on("/", HTTP_GET, []() {
+      portalLastActivityMs = millis();
+      String curSsid = (strcmp(wifiSsid, DEFAULT_WIFI_SSID) == 0) ? "" : htmlEscape(wifiSsid);
+      String html;
+      html.reserve(4096);
+      html += F(
+        "<!DOCTYPE html><html><head>"
+        "<meta charset='utf-8'>"
+        "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+        "<title>Setup WiFi ESP32-C3</title>"
+        "<style>"
+        "body{font-family:sans-serif;background:#1e2326;color:#fff;padding:18px;text-align:center;margin:0}"
+        ".card{max-width:360px;margin:0 auto;background:#262d31;padding:18px;border-radius:12px}"
+        "h2{margin:4px 0 12px;font-size:20px;color:#73c838}"
+        "input[type=text],input[type=password]{width:100%;box-sizing:border-box;padding:12px;margin:7px 0;border-radius:8px;border:1px solid #455a64;background:#181d20;color:#fff;font-size:16px}"
+        ".chk{display:flex;align-items:center;justify-content:center;gap:6px;font-size:13px;color:#cfd8dc;margin:6px 0 10px}"
+        "button{width:100%;padding:12px;margin-top:8px;border:none;border-radius:8px;font-size:15px;font-weight:bold;cursor:pointer}"
+        ".save{background:#73c838;color:#111}"
+        ".cancel{background:#455a64;color:#fff;margin-top:10px}"
+        ".chips{display:flex;flex-wrap:wrap;gap:6px;justify-content:center;margin:8px 0 12px}"
+        ".chip{width:auto;padding:6px 10px;margin:0;background:#37474f;color:#e0f7fa;font-size:13px;font-weight:normal;border-radius:16px}"
+        ".hint{font-size:12px;color:#90a4ae;margin-top:12px;line-height:1.4}"
+        "</style></head><body><div class='card'>"
+        "<h2>Setup Hotspot ESP32-C3</h2>"
+      );
+
+      if (scannedCount > 0) {
+        html += F("<div class='hint' style='margin:0 0 6px'>Ketuk Wi-Fi terdeteksi:</div><div class='chips'>");
+        for (uint8_t i = 0; i < scannedCount; i++) {
+          String esc = htmlEscape(scannedSsids[i]);
+          html += F("<button type='button' class='chip' data-ssid='");
+          html += esc;
+          html += F("' onclick=\"document.getElementById('s').value=this.dataset.ssid\">");
+          html += esc;
+          html += F("</button>");
+        }
+        html += F("</div>");
+      }
+
+      html += F(
+        "<form action='/save' method='POST'>"
+        "<input id='s' type='text' name='ssid' placeholder='Nama Hotspot / Wi-Fi' maxlength='32' value='"
+      );
+      html += curSsid;
+      html += F(
+        "' required>"
+        "<input id='p' type='password' name='pass' placeholder='Password (kosongkan jika tanpa sandi)' maxlength='64'>"
+        "<label class='chk'><input type='checkbox' onchange=\"document.getElementById('p').type=this.checked?'text':'password'\"> Tampilkan password</label>"
+        "<button class='save' type='submit'>SIMPAN &amp; RESTART</button>"
+        "</form>"
+        "<form action='/cancel' method='POST'>"
+        "<button class='cancel' type='submit'>BATAL &amp; KEMBALI</button>"
+        "</form>"
+        "<p class='hint'>Kredensial disimpan permanen di NVS ESP32-C3.<br>SSID maks. 32 byte UTF-8. Password WPA/WPA2 minimal 8 karakter.</p>"
+        "</div></body></html>"
+      );
+
+      setupServer.sendHeader("Cache-Control", "no-cache, no-store, must-revalidate");
+      setupServer.sendHeader("Connection", "close");
+      setupServer.send(200, "text/html", html);
+    });
+
+    setupServer.on("/save", HTTP_POST, []() {
+      portalLastActivityMs = millis();
+      String s = setupServer.arg("ssid");
+      String p = setupServer.arg("pass");
+      s.trim();
+      if (s.length() == 0 || s.length() > 32) {
+        sendPortalError(400, "SSID harus 1-32 byte (emoji/karakter khusus bisa dihitung lebih dari 1 byte).");
+        return;
+      }
+      if (!isValidWifiPass(p.c_str(), p.length())) {
+        sendPortalError(400, "Password harus kosong (tanpa sandi) atau 8-63 karakter (64 hex).");
+        return;
+      }
+      if (!saveWifiCreds(s, p)) {
+        sendPortalError(500, "Gagal menyimpan ke memori NVS ESP32.");
+        return;
+      }
+
+      String esc = htmlEscape(s.c_str());
+      String resp;
+      resp.reserve(320);
+      resp += F("<!DOCTYPE html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'></head>"
+                "<body style='font-family:sans-serif;background:#1e2326;color:#fff;text-align:center;padding:30px'>"
+                "<h3 style='color:#73c838'>Tersimpan!</h3><p>Menyambung ke: <b>");
+      resp += esc;
+      resp += F("</b></p><p>ESP32-C3 sedang restart...</p></body></html>");
+
+      setupServer.sendHeader("Cache-Control", "no-store");
+      setupServer.sendHeader("Connection", "close");
+      setupServer.send(200, "text/html", resp);
+
+      drawWifiSetupSavedScreen(s.c_str());
+      schedulePortalRestart();
+    });
+
+    setupServer.on("/cancel", HTTP_POST, []() {
+      portalLastActivityMs = millis();
+      setupServer.sendHeader("Cache-Control", "no-store");
+      setupServer.sendHeader("Connection", "close");
+      setupServer.send(200, "text/html",
+                       "<!DOCTYPE html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'></head>"
+                       "<body style='font-family:sans-serif;background:#1e2326;color:#fff;text-align:center;padding:30px'>"
+                       "<h3>Dibatalkan</h3><p>ESP32-C3 restart ke pengaturan lama...</p></body></html>");
+      schedulePortalRestart();
+    });
+
+    // Endpoint deteksi captive portal (Android, iOS/macOS, Windows, Firefox)
+    setupServer.on("/generate_204", sendCaptiveRedirect);
+    setupServer.on("/gen_204", sendCaptiveRedirect);
+    setupServer.on("/hotspot-detect.html", sendCaptiveRedirect);
+    setupServer.on("/canonical.html", sendCaptiveRedirect);
+    setupServer.on("/success.txt", sendCaptiveRedirect);
+    setupServer.on("/connecttest.txt", sendCaptiveRedirect);
+    setupServer.on("/ncsi.txt", sendCaptiveRedirect);
+    setupServer.on("/redirect", sendCaptiveRedirect);
+    setupServer.on("/fwlink", sendCaptiveRedirect);
+    setupServer.on("/favicon.ico", []() { setupServer.send(204, "text/plain", ""); });
+    setupServer.onNotFound(sendCaptiveRedirect);
+
+    setupServer.begin();
+    portalServerOk = true;
+  }
+
+  // Sinkronkan state debounce tombol agar non-blocking (tidak memblokir DNS/HTTP)
+  bool btnNow = digitalRead(PIN_BTN);
+  portalWaitBtnRelease = (btnNow == LOW);
+  portalBtnRawPrev     = btnNow;
+  portalBtnStable      = btnNow;
+  portalBtnPressed     = false;
+  portalBtnDebounceMs  = millis();
+}
+
+void serviceWifiSetupPortal() {
+  if (portalDnsOk) dnsServer.processNextRequest();
+  if (portalServerOk) setupServer.handleClient();
+
+  uint32_t now = millis();
+  if (portalRestartPending) {
+    if (static_cast<int32_t>(now - portalRestartAtMs) >= 0) {
+      performPortalRestart();
+    }
+    return;
+  }
+
+  // Timeout otomatis agar baterai tidak terkuras jika lupa keluar dari Mode Setup
+  if (SETUP_PORTAL_TIMEOUT_MS > 0 &&
+      static_cast<uint32_t>(now - portalLastActivityMs) >= SETUP_PORTAL_TIMEOUT_MS) {
+    performPortalRestart();
+    return;
+  }
+
+  // Debounce penuh untuk tombol batal (edge-triggered, kebal noise & release glitch)
+  bool raw = digitalRead(PIN_BTN);
+  if (raw != portalBtnRawPrev) {
+    portalBtnRawPrev    = raw;
+    portalBtnDebounceMs = now;
+  }
+  if (static_cast<uint32_t>(now - portalBtnDebounceMs) > 40) {
+    if (raw != portalBtnStable) {
+      portalBtnStable = raw;
+      if (portalWaitBtnRelease) {
+        if (portalBtnStable == HIGH) {
+          portalWaitBtnRelease = false;
+        }
+      } else if (portalBtnStable == LOW) {
+        portalBtnPressed = true;
+      } else if (portalBtnPressed) {
+        portalBtnPressed = false;
+        performPortalRestart();
+      }
+    }
+  }
+}
+
+void cycleBrightness() {
+  brightIdx = (brightIdx + 1) % BRIGHT_STEPS;
+  tft.setBrightness(brightLevels[brightIdx]);
+  pendingBrightSave = true;
+  brightOsdActive = true;
+  brightOsdUntilMs = millis() + 1800;
+  drawBrightOsd();
+}
+
+void drawTopBar(bool force = false) {
+  if (brightOsdActive && static_cast<int32_t>(millis() - brightOsdUntilMs) >= 0) {
+    brightOsdActive = false;
+    if (pageMode == PAGE_CLOCK) lastDateKey = -1;
+    else lastClockMin = -1;
+    force = true;
+  }
+
+  time_t nowSec = time(nullptr);
+  struct tm ti;
+  gmtime_r(&nowSec, &ti);
+
+  if (brightOsdActive) {
+    if (force) drawBrightOsd();
+  } else {
+    tft.setTextSize(1.0f, 1.0f);
+    if (pageMode == PAGE_CLOCK) {
+      int dateKey = timeSynced ? (ti.tm_year * 10000 + (ti.tm_mon + 1) * 100 + ti.tm_mday)
+                               : ((!wifiRadioOn && !wifiTargetOn) ? -3 : -2);
+      if (force || dateKey != lastDateKey) {
+        lastDateKey = dateKey;
+        tft.fillRect(0, 0, 168, TOP_BAR_H, colTopBar());
+        tft.setFont(&fonts::Font2);
+        tft.setTextDatum(lgfx::middle_left);
+        tft.setTextColor(TFT_WHITE, colTopBar());
+        char buf[24];
+        if (timeSynced) {
+          snprintf(buf, sizeof(buf), "%s. %d %s %02d",
+                   DAY_ID[ti.tm_wday], ti.tm_mday, MONTH_ID[ti.tm_mon], (ti.tm_year + 1900) % 100);
+        } else if (!wifiRadioOn && !wifiTargetOn) {
+          snprintf(buf, sizeof(buf), "WiFi OFF");
+        } else {
+          snprintf(buf, sizeof(buf), "Menunggu HP...");
+        }
+        tft.drawString(buf, 8, TOP_BAR_H / 2);
+        tft.setTextDatum(lgfx::top_left);
+      }
+    } else {
+      int minKey = timeSynced ? (ti.tm_hour * 60 + ti.tm_min) : -2;
+      if (force || minKey != lastClockMin) {
+        lastClockMin = minKey;
+        tft.fillRect(0, 0, 168, TOP_BAR_H, colTopBar());
+        tft.setFont(&fonts::Font4);
+        tft.setTextDatum(lgfx::middle_left);
+        tft.setTextColor(TFT_WHITE, colTopBar());
+        char buf[8];
+        if (timeSynced) snprintf(buf, sizeof(buf), "%02d:%02d", ti.tm_hour, ti.tm_min);
+        else snprintf(buf, sizeof(buf), "--:--");
+        tft.drawString(buf, 10, TOP_BAR_H / 2 + 1);
+        tft.setTextDatum(lgfx::top_left);
+      }
+    }
+  }
+
+  int wState = 0;  // 0=WiFi OFF / Cari Hotspot, 1=Tunggu Widget, 2=Terhubung HP
+  if (wifiRadioOn && wifiReady) wState = (activeClient && activeClient.connected()) ? 2 : 1;
+  if (force || wState != lastWifiState) {
+    lastWifiState = wState;
+    uint16_t col = (wState == 2) ? colWifiOn() : (wState == 1 ? TFT_YELLOW : TFT_DARKGREY);
+    drawWifiIcon(183, 22, col);
+  }
+
+  int bars = batValid ? batteryBarsHyst(batPct, lastBatDrawKey) : -1;
+  if (force || bars != lastBatDrawKey) {
+    lastBatDrawKey = bars;
+    drawBatteryIcon(202, 7, bars, batValid);
+  }
+}
+
+// === ZONA TAMPILAN 1 (JAM, SUHU, MDPL, CUACA) ===
+void drawClockZone(bool force = false) {
+  if (pageMode != PAGE_CLOCK) return;
+  time_t nowSec = time(nullptr);
+  struct tm ti;
+  gmtime_r(&nowSec, &ti);
+
+  int minKey = timeSynced ? (ti.tm_hour * 60 + ti.tm_min) : -2;
+  if (force || minKey != lastClockMin) {
+    lastClockMin = minKey;
+    fillOliveGrad(0, 30, TFT_W, 92);
+    if (timeSynced) {
+      drawSegMask(12,  38, 42, 78, 8, SEG_MAP[ti.tm_hour / 10], TFT_WHITE);
+      drawSegMask(64,  38, 42, 78, 8, SEG_MAP[ti.tm_hour % 10], TFT_WHITE);
+      drawSegMask(134, 38, 42, 78, 8, SEG_MAP[ti.tm_min / 10],  TFT_WHITE);
+      drawSegMask(186, 38, 42, 78, 8, SEG_MAP[ti.tm_min % 10],  TFT_WHITE);
+    } else {
+      drawSegMask(12,  38, 42, 78, 8, 0x40, TFT_LIGHTGREY);
+      drawSegMask(64,  38, 42, 78, 8, 0x40, TFT_LIGHTGREY);
+      drawSegMask(134, 38, 42, 78, 8, 0x40, TFT_LIGHTGREY);
+      drawSegMask(186, 38, 42, 78, 8, 0x40, TFT_LIGHTGREY);
+    }
+    force = true;
+  }
+
+  int secKey = timeSynced ? ti.tm_sec : -1;
+  if (force || secKey != lastClockSec) {
+    lastClockSec = secKey;
+    colonOn = !timeSynced || (ti.tm_sec % 2 == 0);
+    fillOliveGrad(114, 51, 13, 53);
+    if (colonOn) {
+      tft.fillCircle(120, 58, 5, TFT_WHITE);
+      tft.fillCircle(120, 96, 5, TFT_WHITE);
+    }
+  }
+}
+
+void drawThermometer(int cx, int yTop, float tempC) {
+  int yBulb = yTop + 36;
+  tft.fillRoundRect(cx - 7, yTop, 14, 34, 7, TFT_WHITE);
+  tft.fillCircle(cx, yBulb, 11, TFT_WHITE);
+  tft.fillRoundRect(cx - 3, yTop + 4, 6, 30, 3, oliveColorAt(yTop + 18));
+
+  float ratio = tempC / 50.0f;
+  if (ratio < 0.15f) ratio = 0.15f;
+  if (ratio > 0.92f) ratio = 0.92f;
+  int fillH = static_cast<int>(ratio * 26.0f);
+  tft.fillRect(cx - 3, (yTop + 30) - fillH, 6, fillH + 6, colRed());
+  tft.fillCircle(cx, yBulb, 7, colRed());
+
+  tft.fillRect(cx + 10, yTop + 7,  8, 3, TFT_WHITE);
+  tft.fillRect(cx + 10, yTop + 14, 5, 3, TFT_WHITE);
+  tft.fillRect(cx + 10, yTop + 21, 8, 3, TFT_WHITE);
+}
+
+void drawTempZone(bool force = false) {
+  if (pageMode != PAGE_CLOCK) return;
+  bool valid = bmpOk && tempValid;
+  int tDeci = valid ? static_cast<int>(lroundf(lastTempC * 10.0f)) : -9999;
+  if (valid) {
+    if (tDeci > 999) tDeci = 999;
+    if (tDeci < -99) tDeci = -99;
+  }
+  if (!force && tDeci == lastTempDeci) return;
+  lastTempDeci = tDeci;
+
+  fillOliveGrad(0, 129, TFT_W, 59);
+  drawThermometer(36, 135, valid ? lastTempC : 25.0f);
+
+  const int dy = 136, dh = 45, dt = 5, dw = 27;
+  if (valid) {
+    int absD = (tDeci < 0) ? -tDeci : tDeci;
+    int tens = absD / 100;
+    int ones = (absD / 10) % 10;
+    int tenths = absD % 10;
+
+    if (tDeci < 0) drawSegMask(72, dy, dw, dh, dt, 0x40, TFT_WHITE);
+    else if (tens > 0) drawSegMask(72, dy, dw, dh, dt, SEG_MAP[tens], TFT_WHITE);
+    drawSegMask(106, dy, dw, dh, dt, SEG_MAP[ones], TFT_WHITE);
+    tft.fillRect(137, 175, 5, 5, TFT_WHITE);
+    drawSegMask(146, dy, dw, dh, dt, SEG_MAP[tenths], TFT_WHITE);
+  } else {
+    drawSegMask(72,  dy, dw, dh, dt, 0x40, TFT_LIGHTGREY);
+    drawSegMask(106, dy, dw, dh, dt, 0x40, TFT_LIGHTGREY);
+    tft.fillRect(137, 175, 5, 5, TFT_LIGHTGREY);
+    drawSegMask(146, dy, dw, dh, dt, 0x40, TFT_LIGHTGREY);
+  }
+
+  tft.fillCircle(184, 141, 5, TFT_WHITE);
+  fillCircleOliveGrad(184, 141, 2);
+  drawSegMask(196, dy, dw, dh, dt, 0x39, TFT_WHITE);
+}
+
+void drawAltitudeIcon() {
+  uint16_t green = colLime();
+  uint16_t sea   = colSea();
+
+  // Puncak gunung hijau
+  drawThickLine(15, 229, 21, 221, 1, green);
+  drawThickLine(21, 221, 26, 226, 1, green);
+  drawThickLine(26, 226, 33, 214, 1, green);
+  drawThickLine(33, 214, 39, 226, 1, green);
+
+  // Panah ukur vertikal dua arah + garis batas atas
+  tft.fillRoundRect(41, 197, 13, 3, 1, green);
+  tft.fillTriangle(47, 200, 42, 207, 52, 207, green);
+  tft.fillRect(46, 203, 3, 22, green);
+  tft.fillTriangle(47, 230, 42, 223, 52, 223, green);
+
+  // Garis gelombang permukaan laut biru
+  int prevX = 13;
+  int prevY = 236;
+  for (int x = 14; x <= 55; x += 2) {
+    float phase = static_cast<float>(x - 13) * (6.283185f * 3.0f / 42.0f);
+    int wy = 236 + static_cast<int>(lroundf(sinf(phase) * 2.0f));
+    drawThickLine(prevX, prevY, x, wy, 1, sea);
+    prevX = x;
+    prevY = wy;
+  }
+}
+
+void drawAltZone(bool force = false) {
+  if (pageMode != PAGE_CLOCK) return;
+  bool valid = bmpOk && altValid;
+  int altInt = valid ? static_cast<int>(lroundf(altFilteredM)) : -99999;
+  if (valid) {
+    if (altInt > 9999) altInt = 9999;
+    if (altInt < -999) altInt = -999;
+  }
+  if (!force && altInt == lastAltInt) return;
+  lastAltInt = altInt;
+
+  fillOliveGrad(0, 190, TFT_W, 57);
+  drawAltitudeIcon();
+
+  const int dy = 196, dh = 45, dt = 5, dw = 25;
+  if (valid) {
+    int absA = (altInt < 0) ? -altInt : altInt;
+    if (absA >= 1000) drawSegMask(72, dy, dw, dh, dt, SEG_MAP[(absA / 1000) % 10], TFT_WHITE);
+    if (absA >= 100)  drawSegMask(102, dy, dw, dh, dt, SEG_MAP[(absA / 100) % 10], TFT_WHITE);
+    if (absA >= 10)   drawSegMask(132, dy, dw, dh, dt, SEG_MAP[(absA / 10) % 10], TFT_WHITE);
+    drawSegMask(162, dy, dw, dh, dt, SEG_MAP[absA % 10], TFT_WHITE);
+
+    if (altInt < 0) {
+      int minusX = (absA >= 100) ? 72 : (absA >= 10 ? 102 : 132);
+      drawSegMask(minusX, dy, dw, dh, dt, 0x40, TFT_WHITE);
+    }
+  } else {
+    drawSegMask(72,  dy, dw, dh, dt, 0x40, TFT_LIGHTGREY);
+    drawSegMask(102, dy, dw, dh, dt, 0x40, TFT_LIGHTGREY);
+    drawSegMask(132, dy, dw, dh, dt, 0x40, TFT_LIGHTGREY);
+    drawSegMask(162, dy, dw, dh, dt, 0x40, TFT_LIGHTGREY);
+  }
+
+  tft.setFont(&fonts::Font2);
+  tft.setTextSize(1.0f, 1.0f);
+  tft.setTextColor(TFT_WHITE);
+  int ux = 191;
+  int uw = tft.textWidth("MDPL");
+  if (ux + uw > TFT_W - 4) ux = TFT_W - 4 - uw;
+  tft.setTextDatum(lgfx::bottom_left);
+  tft.drawString("MDPL", ux, 242);
+  tft.setTextDatum(lgfx::top_left);
+}
+
+void drawOutlineCloud(int cx, int cy, uint16_t outlineCol, uint16_t fillCol) {
+  tft.fillCircle(cx - 15, cy + 4, 12, outlineCol);
+  tft.fillCircle(cx - 2,  cy - 6, 15, outlineCol);
+  tft.fillCircle(cx + 15, cy + 4, 11, outlineCol);
+  tft.fillRoundRect(cx - 27, cy + 2, 53, 14, 7, outlineCol);
+
+  tft.fillCircle(cx - 15, cy + 4, 9, fillCol);
+  tft.fillCircle(cx - 2,  cy - 6, 12, fillCol);
+  tft.fillCircle(cx + 15, cy + 4, 8, fillCol);
+  tft.fillRoundRect(cx - 24, cy + 2, 47, 10, 5, fillCol);
+}
+
+void drawDrop(int x, int y, uint16_t col) {
+  for (int k = 0; k < 3; k++) {
+    tft.drawLine(x + k, y, x - 5 + k, y + 10, col);
+  }
+}
+
+void drawRainDrops(int cx, int cy, uint16_t col, int count) {
+  for (int i = 0; i < count; i++) {
+    int dx = cx - 20 + i * 12;
+    if (count == 4 && i >= 2) dx += 4;
+    drawDrop(dx, cy, col);
+  }
+}
+
+void drawWeatherZone() {
+  if (pageMode != PAGE_CLOCK) return;
+  fillOliveGrad(0, 250, TFT_W, 70);
+
+  int cx = 54, cy = 274;
+  uint16_t innerCol = tft.color565(12, 14, 9);
+
+  if (!weatherSynced) {
+    drawOutlineCloud(cx, cy + 6, TFT_DARKGREY, innerCol);
+  } else if (weatherId >= 200 && weatherId < 300) {
+    drawOutlineCloud(cx, cy, TFT_WHITE, innerCol);
+    fillOliveGrad(cx - 8, cy + 8, 16, 10);
+    tft.fillTriangle(cx + 3, cy + 7,  cx - 7, cy + 23, cx + 2, cy + 23, colBolt());
+    tft.fillTriangle(cx - 1, cy + 19, cx + 8, cy + 19, cx - 5, cy + 41, colBolt());
+    drawDrop(30, 296, colRain());
+    drawDrop(40, 296, colRain());
+    drawDrop(69, 296, colRain());
+    drawDrop(79, 296, colRain());
+  } else if ((weatherId >= 300 && weatherId < 400) || (weatherId >= 500 && weatherId < 600)) {
+    drawOutlineCloud(cx, cy, TFT_WHITE, innerCol);
+    drawRainDrops(55, 295, colRain(), 4);
+  } else if (weatherId >= 600 && weatherId < 700) {
+    drawOutlineCloud(cx, cy, TFT_WHITE, innerCol);
+    tft.fillCircle(38, 300, 2, TFT_WHITE);
+    tft.fillCircle(54, 304, 2, TFT_WHITE);
+    tft.fillCircle(70, 300, 2, TFT_WHITE);
+  } else if (weatherId >= 700 && weatherId < 800) {
+    drawOutlineCloud(cx, cy - 2, TFT_WHITE, innerCol);
+    tft.fillRoundRect(cx - 22, cy + 21, 44, 4, 2, TFT_LIGHTGREY);
+    tft.fillRoundRect(cx - 16, cy + 29, 32, 4, 2, TFT_LIGHTGREY);
+  } else if (weatherId == 800) {
+    if (!weatherNight) {
+      tft.fillCircle(cx, cy + 10, 14, colBolt());
+      for (int a = 0; a < 360; a += 45) {
+        float rad = a * 0.01745329f;
+        int x1 = cx + static_cast<int>(cosf(rad) * 19);
+        int y1 = (cy + 10) + static_cast<int>(sinf(rad) * 19);
+        int x2 = cx + static_cast<int>(cosf(rad) * 25);
+        int y2 = (cy + 10) + static_cast<int>(sinf(rad) * 25);
+        tft.drawLine(x1, y1, x2, y2, colBolt());
+        tft.drawLine(x1 + 1, y1, x2 + 1, y2, colBolt());
+      }
+    } else {
+      tft.fillCircle(cx, cy + 10, 15, tft.color565(250, 235, 160));
+      fillCircleOliveGrad(cx + 7, cy + 5, 13);
+      tft.fillCircle(cx + 20, cy - 2, 2, TFT_WHITE);
+      tft.fillCircle(cx + 16, cy + 22, 2, TFT_WHITE);
+    }
+  } else if (weatherId == 801 || weatherId == 802) {
+    if (!weatherNight) tft.fillCircle(cx + 14, cy - 8, 11, colBolt());
+    drawOutlineCloud(cx - 3, cy + 4, TFT_WHITE, innerCol);
+  } else {
+    drawOutlineCloud(cx, cy + 6, TFT_WHITE, innerCol);
+  }
+
+  tft.setFont(&fonts::Font4);
+  tft.setTextSize(1.0f, 1.0f);
+  int tw = tft.textWidth(weatherLabel);
+  float sx = (tw > 118) ? (118.0f / static_cast<float>(tw)) : 1.0f;
+  tft.setTextSize(sx, 1.0f);
+  tft.setTextDatum(lgfx::middle_left);
+  tft.setTextColor(TFT_WHITE);
+  tft.drawString(weatherLabel, 112, 284);
+  tft.setTextSize(1.0f, 1.0f);
+  tft.setTextDatum(lgfx::top_left);
+}
+
+void drawClockPageFull() {
+  tft.fillRect(0, 0, TFT_W, TOP_BAR_H, colTopBar());
+  fillOliveGrad(0, MAP_Y, TFT_W, MAP_H);
+  tft.fillRoundRect(12, 123, 216, 4, 2, colLime());
+  tft.drawFastHLine(12, 188, 216, colDivider());
+  tft.drawFastHLine(12, 248, 216, colDivider());
+  lastDateKey = -1;
+  lastClockMin = -1;
+  lastClockSec = -1;
+  lastTempDeci = -9999;
+  lastAltInt = -99999;
+  lastWifiState = -1;
+  lastBatDrawKey = -1;
+  drawTopBar(true);
+  drawClockZone(true);
+  drawTempZone(true);
+  drawAltZone(true);
+  drawWeatherZone();
+}
+
+void drawMapWaiting(int state) {
+  if (pageMode != PAGE_MAP || mapDrawnOnce || state == lastWaitState) return;
+  lastWaitState = state;
+  tft.fillRect(0, MAP_Y, TFT_W, MAP_H, tft.color565(20, 24, 28));
+  tft.setFont(&fonts::Font2);
+  tft.setTextSize(1.0f, 1.0f);
+  tft.setTextDatum(lgfx::middle_center);
+  if (state == 0) {
+    tft.setTextColor(TFT_WHITE, tft.color565(20, 24, 28));
+    tft.drawString("Mencari Hotspot HP...", TFT_W / 2, 150);
+    drawCenteredFit(wifiSsid, 174, colWifiOn(), tft.color565(20, 24, 28));
+  } else {
+    tft.setTextColor(TFT_WHITE, tft.color565(20, 24, 28));
+    tft.drawString("Menunggu Peta dari HP...", TFT_W / 2, 158);
+  }
+  tft.setTextDatum(lgfx::top_left);
+}
+
+void notifyPhonePage() {
+  if (activeClient && activeClient.connected()) {
+    uint8_t msg = (pageMode == PAGE_MAP) ? '2' : '1';
+    activeClient.write(&msg, 1);
+  }
+}
+
+void scheduleWifiOff(uint32_t graceMs) {
+  wifiTargetOn = false;
+  if (!wifiRadioOn) {
+    wifiOffPending    = false;
+    wifiOffNotifySent = false;
+    pendingNotify     = NOTIFY_NONE;
+    return;
+  }
+  if (!wifiOffPending) {
+    wifiOffPending    = true;
+    wifiOffNotifySent = false;
+    wifiOffGraceMs    = graceMs;
+    pendingNotify     = NOTIFY_CLOCK;
+    wifiOffAtMs       = millis() + graceMs;
+  }
+}
+
+// Tidak memanggil operasi socket di sini agar aman dipanggil dari pollButton() di dalam readExact()
+void switchPage(PageMode next) {
+  if (next == pageMode) return;
+  pageMode = next;
+  pageGen++;
+  brightOsdActive = false;
+
+  if (pageMode == PAGE_CLOCK) {
+    drawClockPageFull();
+    if (!timeSynced || !weatherSynced) {
+      // Tetap nyalakan Wi-Fi sementara hingga TIM1 & WTH1 keduanya masuk (atau timeout pengaman)
+      clockSyncActive   = true;
+      clockSyncStartMs  = millis();
+      wifiOffPending    = false;
+      wifiOffNotifySent = false;
+      wifiTargetOn      = true;
+      pendingNotify     = (wifiRadioOn && wifiReady) ? NOTIFY_CLOCK : NOTIFY_NONE;
+    } else {
+      clockSyncActive = false;
+      scheduleWifiOff(WIFI_OFF_GRACE_MS);
+    }
+  } else {
+    clockSyncActive = false;
+    if (wifiOffPending) {
+      if (wifiOffNotifySent || streamDesynced) {
+        streamResetPending = true;
+        pendingNotify      = NOTIFY_NONE;
+      } else {
+        pendingNotify = (wifiRadioOn && wifiReady) ? NOTIFY_MAP : NOTIFY_NONE;
+      }
+      wifiOffPending    = false;
+      wifiOffNotifySent = false;
+    } else {
+      pendingNotify = (wifiRadioOn && wifiReady) ? NOTIFY_MAP : NOTIFY_NONE;
+    }
+    wifiTargetOn   = true;
+    mapDrawnOnce   = false;
+    lastWaitState  = -1;
+    lastClockMin   = -1;
+    lastWifiState  = -1;
+    lastBatDrawKey = -1;
+    tft.fillRect(0, 0, TFT_W, TOP_BAR_H, colTopBar());
+    drawTopBar(true);
+    drawMapWaiting((wifiRadioOn && wifiReady) ? 1 : 0);
+  }
+}
+
+// === SENSOR BMP280 (SUHU & KETINGGIAN) & BATERAI ===
+bool readBmpSensors() {
+  // Baca suhu lebih dulu agar variabel kompensasi internal BMP280 (t_fine) terbarui sebelum baca tekanan
+  float t = bmp.readTemperature();
+  float pHpa = bmp.readPressure() / 100.0f;
+  bool okT = isfinite(t) && t > -40.0f && t < 85.0f;
+  bool okP = isfinite(pHpa) && pHpa >= 300.0f && pHpa <= 1200.0f;
+
+  if (okT) {
+    lastTempC = t;
+    tempValid = true;
+    tempFailCount = 0;
+  } else {
+    if (tempFailCount < 255) tempFailCount++;
+    if (tempFailCount >= 3) tempValid = false;
+  }
+
+  if (okP) {
+    float rawAlt = 44330.0f * (1.0f - powf(pHpa / SEA_LEVEL_HPA, 0.1903f));
+    if (isfinite(rawAlt) && rawAlt > -500.0f && rawAlt < 9000.0f) {
+      if (!altFilterInit) {
+        altFilteredM = rawAlt;
+        altFilterInit = true;
+      } else {
+        altFilteredM = altFilteredM * 0.75f + rawAlt * 0.25f;
+      }
+      altValid = true;
+      altFailCount = 0;
+    } else {
+      okP = false;
+    }
+  }
+
+  if (!okP) {
+    if (altFailCount < 255) altFailCount++;
+    if (altFailCount >= 3) {
+      altValid = false;
+      altFilterInit = false;
+    }
+  }
+
+  if (okT && okP) {
+    bmpFailCount = 0;
+  } else if (bmpFailCount < 255) {
+    bmpFailCount++;
+  }
+  return okT && okP;
+}
+
+bool tryInitBMP(bool reinitWire = false) {
+  if (reinitWire) {
+    Wire.end();
+    delay(10);
+    Wire.begin(PIN_I2C_SDA, PIN_I2C_SCL);
+    Wire.setTimeOut(30);
+    delay(20);
+  }
+  bmpOk = bmp.begin(0x76);
+  if (!bmpOk) bmpOk = bmp.begin(0x77);
+  if (bmpOk) {
+    bmp.setSampling(
+      Adafruit_BMP280::MODE_NORMAL,
+      Adafruit_BMP280::SAMPLING_X2,
+      Adafruit_BMP280::SAMPLING_X16,
+      Adafruit_BMP280::FILTER_X4,
+      Adafruit_BMP280::STANDBY_MS_500
+    );
+    delay(80);
+    bmpFailCount  = 0;
+    tempFailCount = 0;
+    altFailCount  = 0;
+    readBmpSensors();
+    lastBmpMs = millis();
+  }
+  return bmpOk;
+}
+
+void initBMP() {
+  Wire.begin(PIN_I2C_SDA, PIN_I2C_SCL);
+  Wire.setTimeOut(30);
+  delay(40);
+  for (int attempt = 0; attempt < 2 && !bmpOk; attempt++) {
+    if (!tryInitBMP(false)) delay(50);
+  }
+  lastBmpRetryMs = millis();
+}
+
+void readBattery() {
+  uint32_t sumMv = 0;
+  for (int i = 0; i < 16; i++) {
+    sumMv += analogReadMilliVolts(PIN_BAT_ADC);
+    delayMicroseconds(150);
+  }
+  float v = (sumMv / 16.0f) * 2.0f * BAT_CAL / 1000.0f;
+  if (!isfinite(v) || v < 2.2f) {
+    batValid = false;
+    batFilteredV = 0.0f;
+    batPct = 0;
+    return;
+  }
+  batValid = true;
+  if (batFilteredV < 2.2f) batFilteredV = v;
+  else batFilteredV = batFilteredV * 0.85f + v * 0.15f;
+  batPct = voltageToPct(batFilteredV);
+}
+
+void pollButton() {
+  bool raw = digitalRead(PIN_BTN);
+  uint32_t now = millis();
+  if (raw != btnRawPrev) {
+    btnRawPrev = raw;
+    btnDebounceMs = now;
+  }
+  if (static_cast<uint32_t>(now - btnDebounceMs) > 40) {
+    if (raw != btnStable) {
+      btnStable = raw;
+      if (btnStable == LOW) {
+        btnPressStartMs = now;
+        btnLongFired = false;
+      } else if (!btnLongFired) {
+        switchPage(pageMode == PAGE_CLOCK ? PAGE_MAP : PAGE_CLOCK);
+      }
+    } else if (btnStable == LOW && !btnLongFired &&
+               (static_cast<uint32_t>(now - btnPressStartMs) >= 1000)) {
+      btnLongFired = true;
+      cycleBrightness();
+    }
+  }
+}
+
+bool readExact(WiFiClient& client, uint8_t* dst, size_t len,
+               uint32_t idleTimeoutMs, uint32_t deadlineMs, uint32_t expectedGen) {
+  size_t got = 0;
+  uint32_t lastActivity = millis();
+  uint32_t readStreak = 0;
+  while (got < len) {
+    if (pageGen != expectedGen) return false;
+    uint32_t now = millis();
+    if (deadlineMs != 0 && static_cast<int32_t>(now - deadlineMs) >= 0) return false;
+
+    int avail = client.available();
+    if (avail > 0) {
+      size_t need = len - got;
+      size_t take = (static_cast<size_t>(avail) < need) ? static_cast<size_t>(avail) : need;
+      int r = client.read(dst + got, take);
+      if (r > 0) {
+        got += static_cast<size_t>(r);
+        lastActivity = now;
+        if (++readStreak >= 64) {
+          readStreak = 0;
+          pollButton();
+          if (pageGen != expectedGen) return false;
+          yield();
+        }
+        continue;
+      }
+    }
+
+    readStreak = 0;
+    pollButton();
+    if (pageGen != expectedGen) return false;
+    if (!client.connected() || (static_cast<uint32_t>(now - lastActivity) > idleTimeoutMs)) return false;
+    delay(1);
+  }
+  return true;
+}
+
+void sendBeaconPacket(IPAddress target) {
+  if (target == IPAddress(0, 0, 0, 0)) return;
+  if (udp.beginPacket(target, UDP_PORT)) {
+    udp.print("ESP32MAP");
+    udp.endPacket();
+  }
+}
+
+// === MANAJEMEN DAYA WI-FI OTOMATIS ===
+void enableWiFi() {
+  uint32_t now = millis();
+  wifiOffPending       = false;
+  wifiOffNotifySent    = false;
+  pendingNotify        = NOTIFY_NONE;
+  streamDesynced       = false;
+  streamResetPending   = false;
+  wifiReady            = false;
+  beaconArmed          = false;
+  wifiRetryCount       = 0;
+  lastUdpRetryMs       = now;
+  lastReconnectMs      = now;
+  wifiRadioOn          = true;
+  lastWifiTransitionMs = now;
+  if (clockSyncActive) clockSyncStartMs = now;
+
+  WiFi.persistent(false);
+  WiFi.mode(WIFI_STA);
+  WiFi.setAutoReconnect(true);
+  wifiBeginSta();
+  WiFi.setTxPower(WIFI_POWER_8_5dBm);
+  WiFi.setSleep(false);
+}
+
+void disableWiFi() {
+  if (activeClient) activeClient.stop();
+  if (udpStarted) {
+    udp.stop();
+    udpStarted = false;
+  }
+  if (serverStarted) {
+    server.end();
+    serverStarted = false;
+  }
+  wifiReady          = false;
+  beaconArmed        = false;
+  wifiRadioOn        = false;
+  wifiOffPending     = false;
+  wifiOffNotifySent  = false;
+  pendingNotify      = NOTIFY_NONE;
+  streamDesynced     = false;
+  streamResetPending = false;
+
+  WiFi.setAutoReconnect(false);
+  WiFi.disconnect(true, false);
+  WiFi.mode(WIFI_OFF);
+  lastWifiTransitionMs = millis();
+
+  if (pageMode == PAGE_CLOCK) {
+    lastDateKey   = -1;
+    lastWifiState = -1;
+  }
+}
+
+void applyWifiState() {
+  uint32_t now = millis();
+
+  if (wifiTargetOn && !wifiRadioOn) {
+    if (static_cast<uint32_t>(now - lastWifiTransitionMs) >= WIFI_COOLDOWN_MS) {
+      enableWiFi();
+    }
+    return;
+  }
+
+  if (wifiTargetOn && wifiRadioOn) {
+    if (streamResetPending || streamDesynced) {
+      streamResetPending = false;
+      streamDesynced     = false;
+      wifiOffNotifySent  = false;
+      pendingNotify      = NOTIFY_NONE;
+      if (activeClient) activeClient.stop();
+      beaconArmed  = true;
+      nextBeaconMs = now + BEACON_RETRY_MS;
+    } else if (pendingNotify != NOTIFY_NONE) {
+      WifiNotifyState n = pendingNotify;
+      pendingNotify = NOTIFY_NONE;
+      if (activeClient && activeClient.connected()) {
+        uint8_t msg = (n == NOTIFY_MAP) ? '2' : '1';
+        activeClient.write(&msg, 1);
+      }
+    }
+    return;
+  }
+
+  if (!wifiTargetOn && wifiRadioOn && wifiOffPending) {
+    if (pendingNotify == NOTIFY_CLOCK) {
+      pendingNotify = NOTIFY_NONE;
+      if (activeClient && activeClient.connected()) {
+        uint8_t msg = '1';
+        activeClient.write(&msg, 1);
+        wifiOffNotifySent = true;
+        wifiOffAtMs       = now + wifiOffGraceMs;
+      } else {
+        wifiOffNotifySent = false;
+        wifiOffAtMs       = now;
+      }
+    }
+    bool gracePassed    = (static_cast<int32_t>(now - wifiOffAtMs) >= 0);
+    bool cooldownPassed = (static_cast<uint32_t>(now - lastWifiTransitionMs) >= WIFI_COOLDOWN_MS);
+    if (gracePassed && cooldownPassed) {
+      disableWiFi();
+    }
+  }
+}
+
+void checkClockSyncDone() {
+  if (!clockSyncActive || pageMode != PAGE_CLOCK) return;
+  if (timeSynced && weatherSynced) {
+    clockSyncActive = false;
+    scheduleWifiOff(SYNC_AFTER_BOTH_MS);
+  } else if (SYNC_TIMEOUT_MS > 0 &&
+             (static_cast<uint32_t>(millis() - clockSyncStartMs) >= SYNC_TIMEOUT_MS)) {
+    clockSyncActive = false;
+    scheduleWifiOff(WIFI_OFF_GRACE_MS);
+  }
+}
+
+void manageWiFi() {
+  if (!wifiRadioOn || !wifiTargetOn) return;
+
+  bool connected = (WiFi.status() == WL_CONNECTED) && (WiFi.localIP() != IPAddress(0, 0, 0, 0));
+  uint32_t now = millis();
+
+  if (connected && !wifiReady) {
+    wifiReady      = true;
+    wifiRetryCount = 0;
+    beaconArmed    = false;
+    if (!serverStarted) {
+      server.begin();
+      serverStarted = true;
+    }
+    if (!udpStarted) {
+      if (udp.begin(0)) udpStarted = true;
+      else lastUdpRetryMs = now;
+    }
+    if (pageMode == PAGE_MAP) drawMapWaiting(1);
+  } else if (!connected && wifiReady) {
+    wifiReady      = false;
+    beaconArmed    = false;
+    streamDesynced = false;
+    if (activeClient) activeClient.stop();
+    if (udpStarted) {
+      udp.stop();
+      udpStarted = false;
+    }
+    if (pageMode == PAGE_MAP) drawMapWaiting(0);
+  }
+
+  if (connected && wifiReady && !udpStarted &&
+      (static_cast<uint32_t>(now - lastUdpRetryMs) >= 3000)) {
+    lastUdpRetryMs = now;
+    if (udp.begin(0)) {
+      udpStarted  = true;
+      beaconArmed = false;
+    }
+  }
+
+  if (!connected && (static_cast<uint32_t>(now - lastReconnectMs) >= 20000)) {
+    lastReconnectMs = now;
+    wifiRetryCount++;
+    if (wifiRetryCount >= 2) {
+      wifiRetryCount = 0;
+      WiFi.disconnect(false);
+      wifiBeginSta();
+      WiFi.setTxPower(WIFI_POWER_8_5dBm);
+      WiFi.setSleep(false);
+    } else {
+      WiFi.reconnect();
+    }
+  }
+
+  if (connected && udpStarted && (!activeClient || !activeClient.connected())) {
+    if (!beaconArmed || static_cast<int32_t>(now - nextBeaconMs) >= 0) {
+      beaconArmed  = true;
+      nextBeaconMs = now + BEACON_INTERVAL_MS;
+      IPAddress gw = WiFi.gatewayIP();
+      IPAddress bc = WiFi.broadcastIP();
+      sendBeaconPacket(gw);
+      if (bc != gw) sendBeaconPacket(bc);
+    }
+  }
+}
+
+void setup() {
+  pinMode(PIN_BTN, INPUT_PULLUP);
+  analogReadResolution(12);
+  analogSetPinAttenuation(PIN_BAT_ADC, ADC_11db);
+
+  loadBrightness();
+  loadWifiCreds();
+
+  tft.init();
+  tft.setRotation(0);
+  tft.setBrightness(0);
+  tft.setSwapBytes(true);
+
+  // Tahan tombol ~440 ms saat power ON untuk masuk Mode Setup WiFi (toleran bounce, tidak bentrok dg kecerahan)
+  if (digitalRead(PIN_BTN) == LOW) {
+    uint8_t lowCount = 0;
+    for (uint8_t i = 0; i < 22; i++) {
+      delay(20);
+      if (digitalRead(PIN_BTN) == LOW) lowCount++;
+      if (i >= 3 && lowCount == 0) break;
+    }
+    if (lowCount >= 18 && digitalRead(PIN_BTN) == LOW) {
+      tft.setBrightness(brightLevels[brightIdx]);
+      startWifiSetupPortal();
+      return;
+    }
+  }
+
+  initBMP();
+  readBattery();
+  lastBatMs = millis();
+  drawClockPageFull();
+  tft.setBrightness(brightLevels[brightIdx]);
+
+  // Saat pertama menyala, Wi-Fi ON sementara di Tampilan 1 hingga jam & cuaca sinkron
+  clockSyncActive  = true;
+  clockSyncStartMs = millis();
+  wifiTargetOn     = true;
+  enableWiFi();
+}
+
+void loop() {
+  if (setupModeActive) {
+    serviceWifiSetupPortal();
+    delay(2);
+    return;
+  }
+
+  pollButton();
+  checkClockSyncDone();
+  applyWifiState();
+  manageWiFi();
+
+  bool processedPacket = false;
+
+  if (wifiRadioOn && wifiTargetOn && wifiReady) {
+    WiFiClient incoming = server.accept();
+    if (incoming) {
+      if (activeClient) activeClient.stop();
+      activeClient = incoming;
+      activeClient.setNoDelay(true);
+      activeClient.setTimeout(1000);
+      lastPacketMs       = millis();
+      streamDesynced     = false;
+      streamResetPending = false;
+      pendingNotify      = NOTIFY_NONE;
+      notifyPhonePage();
+    }
+
+    if (activeClient && !activeClient.connected()) {
+      activeClient.stop();
+    }
+
+    if (activeClient && activeClient.connected() && activeClient.available() >= 8) {
+      processedPacket = true;
+      uint32_t startGen = pageGen;
+      uint8_t hdr[8];
+
+      if (!readExact(activeClient, hdr, 8, 1500, 0, startGen)) {
+        if (pageGen != startGen) {
+          streamDesynced = true;
+        } else {
+          activeClient.stop();
+          beaconArmed  = true;
+          nextBeaconMs = millis() + BEACON_RETRY_MS;
+        }
+      } else if (memcmp(hdr, "TIM1", 4) == 0) {
+        uint32_t localEpoch = static_cast<uint32_t>(hdr[4])
+                            | (static_cast<uint32_t>(hdr[5]) << 8)
+                            | (static_cast<uint32_t>(hdr[6]) << 16)
+                            | (static_cast<uint32_t>(hdr[7]) << 24);
+        if (localEpoch >= 1700000000UL) {
+          struct timeval tv = { static_cast<time_t>(localEpoch), 0 };
+          settimeofday(&tv, nullptr);
+          timeSynced = true;
+          drawTopBar();
+          drawClockZone();
+        }
+        lastPacketMs = millis();
+      } else if (memcmp(hdr, "WTH1", 4) == 0) {
+        uint16_t wid   = static_cast<uint16_t>(hdr[4]) | (static_cast<uint16_t>(hdr[5]) << 8);
+        uint8_t  night = hdr[6];
+        uint8_t  llen  = hdr[7];
+        if (llen > 16) {
+          activeClient.stop();
+          beaconArmed  = true;
+          nextBeaconMs = millis() + BEACON_RETRY_MS;
+        } else {
+          uint8_t lbuf[16];
+          if (llen == 0 || readExact(activeClient, lbuf, llen, 1500, 0, startGen)) {
+            char newLabel[17];
+            size_t outIdx = 0;
+            for (uint8_t i = 0; i < llen && outIdx < 16; i++) {
+              char c = static_cast<char>(lbuf[i]);
+              if (c >= 32 && c <= 126) newLabel[outIdx++] = c;
+            }
+            newLabel[outIdx] = '\0';
+            if (outIdx == 0) {
+              strncpy(newLabel, "CUACA", sizeof(newLabel) - 1);
+              newLabel[sizeof(newLabel) - 1] = '\0';
+            }
+
+            bool isNight = (night != 0);
+            bool changed = !weatherSynced || (wid != weatherId) ||
+                           (isNight != weatherNight) || (strcmp(newLabel, weatherLabel) != 0);
+
+            weatherId    = wid;
+            weatherNight = isNight;
+            strncpy(weatherLabel, newLabel, sizeof(weatherLabel) - 1);
+            weatherLabel[sizeof(weatherLabel) - 1] = '\0';
+            weatherSynced = true;
+            lastPacketMs  = millis();
+            if (pageMode == PAGE_CLOCK && changed) drawWeatherZone();
+          } else {
+            if (pageGen != startGen) {
+              streamDesynced = true;
+            } else {
+              activeClient.stop();
+              beaconArmed  = true;
+              nextBeaconMs = millis() + BEACON_RETRY_MS;
+            }
+          }
+        }
+      } else if (memcmp(hdr, "MAP1", 4) == 0) {
+        if (pageMode != PAGE_MAP) {
+          // Sedang menunggu sync jam/cuaca di Tampilan 1: langsung potong peta tanpa baca 136 KB
+          activeClient.stop();
+          streamDesynced = false;
+          beaconArmed    = true;
+          nextBeaconMs   = millis() + BEACON_RETRY_MS;
+        } else {
+          uint16_t w = static_cast<uint16_t>(hdr[4]) | (static_cast<uint16_t>(hdr[5]) << 8);
+          uint16_t h = static_cast<uint16_t>(hdr[6]) | (static_cast<uint16_t>(hdr[7]) << 8);
+          if (w != TFT_W || h != MAP_H) {
+            activeClient.stop();
+            beaconArmed  = true;
+            nextBeaconMs = millis() + BEACON_RETRY_MS;
+          } else {
+            uint32_t frameDeadline = millis() + FRAME_DEADLINE_MS;
+            if (frameDeadline == 0) frameDeadline = 1; // Hindari bentrok dengan penanda 'tanpa deadline' (0)
+            bool ok = true;
+            for (uint16_t y = 0; y < MAP_H; y += STRIP_ROWS) {
+              if (pageGen != startGen) {
+                ok = false;
+                break;
+              }
+              size_t bytesLen = static_cast<size_t>(TFT_W) * STRIP_ROWS * 2;
+              if (!readExact(activeClient, reinterpret_cast<uint8_t*>(stripBuf),
+                             bytesLen, 3000, frameDeadline, startGen)) {
+                ok = false;
+                break;
+              }
+              if (pageGen != startGen) {
+                ok = false;
+                break;
+              }
+              tft.pushImage(0, MAP_Y + y, TFT_W, STRIP_ROWS, stripBuf);
+              pollButton();
+            }
+            if (ok) {
+              if (pageMode == PAGE_MAP && pageGen == startGen) {
+                mapDrawnOnce = true;
+              }
+              lastPacketMs = millis();
+            } else {
+              if (pageGen != startGen) {
+                streamDesynced = true;
+              } else {
+                activeClient.stop();
+                beaconArmed  = true;
+                nextBeaconMs = millis() + BEACON_RETRY_MS;
+              }
+            }
+          }
+        }
+      } else {
+        activeClient.stop();
+        beaconArmed  = true;
+        nextBeaconMs = millis() + BEACON_RETRY_MS;
+      }
+    } else if (activeClient && activeClient.connected() &&
+               (static_cast<uint32_t>(millis() - lastPacketMs) > CLIENT_IDLE_MS)) {
+      activeClient.stop();
+      beaconArmed  = true;
+      nextBeaconMs = millis() + BEACON_RETRY_MS;
+    }
+  }
+
+  checkClockSyncDone();
+  applyWifiState();
+
+  uint32_t now = millis();
+  if (!bmpOk && (static_cast<uint32_t>(now - lastBmpRetryMs) >= 10000)) {
+    lastBmpRetryMs = now;
+    if (tryInitBMP(true)) {
+      drawTempZone(true);
+      drawAltZone(true);
+    }
+  }
+  if (bmpOk && (static_cast<uint32_t>(now - lastBmpMs) >= 2000)) {
+    lastBmpMs = now;
+    readBmpSensors();
+    if (bmpFailCount >= 3) {
+      bmpOk          = false;
+      bmpFailCount   = 0;
+      tempValid      = false;
+      altValid       = false;
+      altFilterInit  = false;
+      lastBmpRetryMs = now;
+      drawTempZone(true);
+      drawAltZone(true);
+    } else {
+      drawTempZone();
+      drawAltZone();
+    }
+  }
+  if (static_cast<uint32_t>(now - lastBatMs) >= 5000) {
+    readBattery();
+    lastBatMs = now;
+  }
+
+  drawTopBar();
+  drawClockZone();
+
+  if (pendingBrightSave) {
+    pendingBrightSave = false;
+    if (prefs.begin("c3map", false)) {
+      prefs.putUChar("br", brightIdx);
+      prefs.end();
+    }
+  }
+
+  if (!processedPacket) delay(2);
+}
